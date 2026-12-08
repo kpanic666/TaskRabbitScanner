@@ -34,7 +34,7 @@ logging.basicConfig(level=logging.WARNING, format='%(asctime)s - %(levelname)s -
 logger = logging.getLogger(__name__)
 
 # Configuration constants - modify these to adjust behavior
-MAX_PAGES_FOR_TESTING = None   # Set to None to scan all pages, or number to limit pages
+MAX_PAGES_FOR_TESTING = 1   # Set to None to scan all pages, or number to limit pages
 DEFAULT_ADDRESS = "448 W 46th St, new york, 10036, NY"
 
 # Address dictionary for location selection
@@ -1433,7 +1433,7 @@ class TaskRabbitParser:
     def _get_csv_fieldnames(self) -> List[str]:
         """Return CSV columns for the current category."""
         fieldnames = [
-            'name', 'hourly_rate', 'review_rating', 'review_count',
+            'name', 'avatar_id', 'hourly_rate', 'review_rating', 'review_count',
             'furniture_tasks', 'overall_tasks',
         ]
         if self.category == 'general_mounting':

@@ -61,7 +61,26 @@ def _extract_tv_mounting_task_counts(card_text: str, card_html: str):
 
 def _tasker_key(tasker: Dict[str, str]) -> str:
     """Dedupe key for a tasker row."""
-    return f"{tasker.get('name', '')}|{tasker.get('hourly_rate', '')}"
+    return (
+        f"{tasker.get('name', '')}|{tasker.get('hourly_rate', '')}|"
+        f"{tasker.get('avatar_id', '')}|{tasker.get('review_count', '')}"
+    )
+
+
+def _extract_avatar_id(card) -> str:
+    """Extract the unique Cloudinary image ID from the tasker's avatar."""
+    try:
+        images = card.find_elements(
+            By.XPATH, ".//img[contains(@src, 'cloudinary')]"
+        )
+        for img in images:
+            src = img.get_attribute('src') or ''
+            match = re.search(r"/v\d+/([A-Za-z0-9_-]+)\.", src)
+            if match:
+                return match.group(1)
+    except Exception:
+        pass
+    return "Not found"
 
 
 def _add_new_taskers(page_taskers: List[Dict[str, str]], all_taskers: List[Dict[str, str]], seen) -> int:
@@ -547,6 +566,8 @@ def extract_taskers_from_current_page(ctx) -> List[Dict[str, str]]:
             except Exception as e:
                 logger.debug(f"Error extracting Elite status: {e}")
 
+            avatar_id = _extract_avatar_id(card)
+
             # Clean hourly rate by removing '/hr' suffix
             clean_rate = rate
             if rate != "Rate not found" and rate.endswith('/hr'):
@@ -554,6 +575,7 @@ def extract_taskers_from_current_page(ctx) -> List[Dict[str, str]]:
 
             tasker = {
                 'name': name,
+                'avatar_id': avatar_id,
                 'hourly_rate': clean_rate,
                 'review_rating': review_rating,
                 'review_count': review_count,
