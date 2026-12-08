@@ -16,7 +16,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 # Configuration: Tasker name to track across categories
-TASKER_NAME = 'An K'
+TASKER_NAME = 'Maksim C'
 
 
 def parse_hourly_rate(rate_str):

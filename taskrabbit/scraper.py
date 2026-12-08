@@ -59,11 +59,118 @@ def _extract_tv_mounting_task_counts(card_text: str, card_html: str):
     return tv_mounting_tasks, overall_mounting_tasks
 
 
+def _tasker_key(tasker: Dict[str, str]) -> str:
+    """Dedupe key for a tasker row."""
+    return f"{tasker.get('name', '')}|{tasker.get('hourly_rate', '')}"
+
+
+def _add_new_taskers(page_taskers: List[Dict[str, str]], all_taskers: List[Dict[str, str]], seen) -> int:
+    """Append taskers not already collected; return count of new additions."""
+    added = 0
+    for tasker in page_taskers:
+        key = _tasker_key(tasker)
+        if key not in seen:
+            seen.add(key)
+            all_taskers.append(tasker)
+            added += 1
+    return added
+
+
+LOAD_MORE_SELECTORS = [
+    "//button[contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'load more')]",
+    "//a[contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'load more')]",
+    "//button[contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'show more')]",
+    "//a[contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'show more')]",
+    "//button[contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'more taskers')]",
+    "//button[contains(@class, 'MuiPaginationItem-next')]",
+    "//a[contains(@class, 'MuiPaginationItem-next')]",
+    "//button[@aria-label='Go to next page']",
+    "//a[@aria-label='Go to next page']",
+    "//button[@aria-label='Next page']",
+    "//a[@aria-label='Next page']",
+    "//a[@rel='next']",
+    "//button[@rel='next']",
+]
+
+
+def _click_load_more_or_next(ctx) -> bool:
+    """Try to click a 'load more' / 'show more' / next-page control. Returns True if clicked."""
+    logger = ctx.__dict__.get('logger') or __import__('logging').getLogger(__name__)
+    driver = ctx.driver
+    for selector in LOAD_MORE_SELECTORS:
+        try:
+            elements = driver.find_elements(By.XPATH, selector)
+            for element in elements:
+                if not (element.is_displayed() and element.is_enabled()):
+                    continue
+                element_class = (element.get_attribute('class') or '').lower()
+                aria_disabled = (element.get_attribute('aria-disabled') or '').lower()
+                if 'disabled' in element_class or aria_disabled == 'true':
+                    continue
+                try:
+                    element.click()
+                except Exception:
+                    driver.execute_script("arguments[0].click();", element)
+                logger.info(f"Clicked load-more/next control: {selector}")
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _extract_remaining_via_scroll(ctx, all_taskers: List[Dict[str, str]], seen, pages_processed: int):
+    """Keep scrolling/clicking load-more until no new taskers appear.
+
+    Handles infinite-scroll results pages and numbered pagination that
+    get_available_page_numbers could not enumerate (e.g. ellipsis truncation).
+    """
+    logger = ctx.__dict__.get('logger') or __import__('logging').getLogger(__name__)
+    driver = ctx.driver
+
+    if ctx.max_pages:
+        pages_remaining = max(0, ctx.max_pages - pages_processed)
+        max_iterations = max(1, pages_remaining + 2)
+    else:
+        pages_remaining = None
+        max_iterations = 40  # safety cap for unlimited mode
+
+    stall_count = 0
+    for _ in range(max_iterations):
+        if pages_remaining is not None and pages_remaining <= 0:
+            break
+
+        # Scroll to the bottom repeatedly to trigger lazy loading.
+        for _ in range(3):
+            try:
+                driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")
+            except Exception:
+                break
+            time.sleep(1.2)
+
+        clicked = _click_load_more_or_next(ctx)
+        if clicked:
+            time.sleep(3)
+
+        page_taskers = extract_taskers_from_current_page(ctx)
+        added = _add_new_taskers(page_taskers, all_taskers, seen)
+
+        if added:
+            stall_count = 0
+            if pages_remaining is not None:
+                pages_remaining -= 1
+            logger.info(f"Scroll pagination: +{added} new taskers (total {len(all_taskers)})")
+        else:
+            stall_count += 1
+            if stall_count >= 2:
+                break
+
+
 def extract_tasker_data(ctx) -> List[Dict[str, str]]:
     """Extract tasker names and hourly rates from all paginated pages."""
     logger = ctx.__dict__.get('logger') or __import__('logging').getLogger(__name__)
     logger.info("Extracting tasker data from all pages...")
     all_taskers: List[Dict[str, str]] = []
+    seen = set()
 
     # First, get all available page numbers
     available_pages = get_available_page_numbers(ctx)
@@ -73,6 +180,7 @@ def extract_tasker_data(ctx) -> List[Dict[str, str]]:
 
     logger.info(f"Found {len(available_pages)} pages to process: {available_pages}")
 
+    pages_processed = 0
     # Process each page individually
     for page_num in available_pages:
         logger.info(f"Processing page {page_num}...")
@@ -95,8 +203,13 @@ def extract_tasker_data(ctx) -> List[Dict[str, str]]:
             logger.warning(f"No taskers found on page {page_num}, but continuing to next page...")
             continue
 
-        logger.info(f"Found {len(page_taskers)} taskers on page {page_num}")
-        all_taskers.extend(page_taskers)
+        added = _add_new_taskers(page_taskers, all_taskers, seen)
+        pages_processed += 1
+        logger.info(f"Found {len(page_taskers)} taskers on page {page_num} ({added} new)")
+
+    # Fallback for infinite scroll / load-more pagination and any
+    # numbered pages that could not be enumerated or navigated to.
+    _extract_remaining_via_scroll(ctx, all_taskers, seen, pages_processed)
 
     logger.info(f"Total taskers extracted from all pages: {len(all_taskers)}")
     return all_taskers
@@ -160,10 +273,9 @@ def extract_taskers_from_current_page(ctx) -> List[Dict[str, str]]:
         logger.error("No tasker cards found on page")
         return []
 
-    # Limit to 15 taskers per page as specified
-    if len(tasker_cards) > 15:
-        logger.info(f"Found {len(tasker_cards)} cards, limiting to 15 per page as specified")
-        tasker_cards = tasker_cards[:15]
+    # Process all visible cards. Infinite-scroll pages accumulate cards
+    # beyond a single page's worth, so no truncation here; duplicates are
+    # removed later by _add_new_taskers dedupe.
     logger.info(f"Processing {len(tasker_cards)} tasker cards")
 
     # Extract name and rate from each card
