@@ -1,6 +1,6 @@
 import time
 import re
-from typing import List, Dict
+from typing import Any, Dict, List, Optional, Tuple
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
@@ -65,6 +65,20 @@ def _tasker_key(tasker: Dict[str, str]) -> str:
         f"{tasker.get('name', '')}|{tasker.get('hourly_rate', '')}|"
         f"{tasker.get('avatar_id', '')}|{tasker.get('review_count', '')}"
     )
+
+
+def _identity_key(identity: Dict[str, str]) -> str:
+    """Dedupe key for a lightweight card identity."""
+    for field in ('avatar_id', 'tasker_id', 'profile_url'):
+        value = (identity.get(field) or '').strip()
+        if value and value.lower() not in ('not found', 'none'):
+            return f"{field}:{value}"
+    avatar_src = (identity.get('avatar_src') or '').strip()
+    if avatar_src:
+        return f"avatar_src:{avatar_src}"
+    name = re.sub(r'\s+', ' ', (identity.get('name') or '').strip().lower())
+    signature = (identity.get('signature') or '').strip()
+    return f"name:{name}|signature:{signature}"
 
 
 def _extract_avatar_id(card) -> str:
@@ -234,17 +248,12 @@ def extract_tasker_data(ctx) -> List[Dict[str, str]]:
     return all_taskers
 
 
-def extract_taskers_from_current_page(ctx) -> List[Dict[str, str]]:
-    """Extract tasker names and hourly rates from the current page only."""
+def _find_tasker_cards(ctx) -> List[Any]:
+    """Wait for and return visible tasker card elements."""
     logger = ctx.__dict__.get('logger') or __import__('logging').getLogger(__name__)
     driver = ctx.driver
 
-    logger.debug("Extracting taskers from current page...")
-    taskers: List[Dict[str, str]] = []
-
-    # Enhanced debug logging to capture what we actually see
-    logger.info(f"Current URL: {driver.current_url}")
-    logger.info(f"Page title: {driver.title}")
+    logger.debug("Finding tasker cards on current page...")
 
     # Wait for results page to become ready.
     # Prefer explicit waits over fixed sleeps, since load time varies by category/page.
@@ -292,13 +301,36 @@ def extract_taskers_from_current_page(ctx) -> List[Dict[str, str]]:
         logger.error("No tasker cards found on page")
         return []
 
+    return tasker_cards
+
+
+def extract_taskers_from_current_page(ctx, only_card_index: Optional[int] = None) -> List[Dict[str, str]]:
+    """Extract tasker names and hourly rates from the current page only."""
+    logger = ctx.__dict__.get('logger') or __import__('logging').getLogger(__name__)
+    driver = ctx.driver
+
+    logger.debug("Extracting taskers from current page...")
+    taskers: List[Dict[str, str]] = []
+
+    # Enhanced debug logging to capture what we actually see
+    logger.info(f"Current URL: {driver.current_url}")
+    logger.info(f"Page title: {driver.title}")
+
+    tasker_cards = _find_tasker_cards(ctx)
+    if not tasker_cards:
+        return []
+
     # Process all visible cards. Infinite-scroll pages accumulate cards
     # beyond a single page's worth, so no truncation here; duplicates are
     # removed later by _add_new_taskers dedupe.
     logger.info(f"Processing {len(tasker_cards)} tasker cards")
+    if only_card_index is not None:
+        logger.info(f"Extracting full data for card {only_card_index + 1} only")
 
     # Extract name and rate from each card
     for i, card in enumerate(tasker_cards):
+        if only_card_index is not None and i != only_card_index:
+            continue
         try:
             # Extract name
             name = "Name not found"
@@ -634,6 +666,151 @@ def extract_taskers_from_current_page(ctx) -> List[Dict[str, str]]:
 
     logger.info(f"Successfully extracted {len(taskers)} taskers from current page")
     return taskers
+
+
+_LIGHTWEIGHT_TASKER_CARDS_JS = """
+const cards = arguments[0];
+const nameSelectors = [
+  'button.TRTextButtonPrimary-Root',
+  'button[class*="TRTextButtonPrimary-Root"]',
+  'button[class*="mui-1pbxn54"]',
+  'button[class*="MuiButton-textPrimary"]',
+  'span[class*="mui-5xjf89"]',
+  'h3'
+];
+const skipPattern = /review|task|hour|\\$|\\/hr|read more|select|continue|photo|elite|verified|member since/i;
+function cleanText(value) {
+  return (value || '').replace(/\\s+/g, ' ').trim();
+}
+function addCandidate(list, value) {
+  const text = cleanText(value);
+  if (text && text.length <= 60 && !skipPattern.test(text) && !list.includes(text)) {
+    list.push(text);
+  }
+}
+function hashText(text) {
+  let h = 0;
+  for (let i = 0; i < text.length; i++) {
+    h = ((h << 5) - h + text.charCodeAt(i)) | 0;
+  }
+  return (h >>> 0).toString(36);
+}
+return cards.map((card) => {
+  const candidates = [];
+  for (const selector of nameSelectors) {
+    for (const el of card.querySelectorAll(selector)) {
+      addCandidate(candidates, el.innerText || el.textContent);
+    }
+  }
+  if (candidates.length === 0) {
+    for (const el of card.querySelectorAll('button,span,h1,h2,h3,h4,p')) {
+      addCandidate(candidates, el.innerText || el.textContent);
+      if (candidates.length >= 20) break;
+    }
+  }
+  const avatarImg = card.querySelector('img[src*="cloudinary"], img[srcset*="cloudinary"]');
+  const avatarSrc = avatarImg ? cleanText(avatarImg.getAttribute('srcset') || avatarImg.getAttribute('src')) : '';
+  const avatarMatch = avatarSrc.match(/\\/v\\d+\\/([A-Za-z0-9_-]+)\\./);
+  const profileLink = [...card.querySelectorAll('a[href]')]
+    .map((a) => a.href)
+    .find((href) => /\\/(taskers?|profile|tasker)\\/[^/?#]+/i.test(href)) || '';
+  const profileMatch = profileLink.match(/\\/(?:taskers?|profile|tasker)\\/([A-Za-z0-9_-]+)/i);
+  const idEl = card.querySelector('[data-tasker-id],[data-user-id],[data-member-id],[data-id]');
+  let taskerId = '';
+  if (idEl) {
+    taskerId = idEl.getAttribute('data-tasker-id') || idEl.getAttribute('data-user-id') ||
+      idEl.getAttribute('data-member-id') || idEl.getAttribute('data-id') || '';
+  }
+  if (!taskerId && profileMatch) {
+    taskerId = profileMatch[1];
+  }
+  return {
+    name_candidates: candidates.slice(0, 20),
+    avatar_id: avatarMatch ? avatarMatch[1] : 'Not found',
+    avatar_src: avatarSrc,
+    profile_url: profileLink,
+    tasker_id: taskerId,
+    signature: hashText(card.innerHTML || '')
+  };
+});
+"""
+
+
+def _lightweight_identity_fallback(ctx, card) -> Dict[str, Any]:
+    """Selenium fallback for one card when the batch JS extraction fails."""
+    name_candidates = []
+    for selector in NAME_SELECTORS_CARD:
+        try:
+            for element in card.find_elements(By.XPATH, selector):
+                if element and element.is_displayed():
+                    text = element.text.strip()
+                    if ctx.is_potential_name(text):
+                        name_candidates.append(text)
+        except Exception:
+            continue
+    return {
+        'name_candidates': name_candidates,
+        'avatar_id': _extract_avatar_id(card),
+        'avatar_src': '',
+        'profile_url': '',
+        'tasker_id': '',
+        'signature': '',
+    }
+
+
+def extract_lightweight_taskers_from_current_page(ctx) -> List[Tuple[Dict[str, str], int]]:
+    """Extract only tasker identity fields, returning (identity, card_index) pairs."""
+    logger = ctx.__dict__.get('logger') or __import__('logging').getLogger(__name__)
+    driver = ctx.driver
+    tasker_cards = _find_tasker_cards(ctx)
+    if not tasker_cards:
+        return []
+
+    rows: List[Any] = []
+    try:
+        rows = driver.execute_script(_LIGHTWEIGHT_TASKER_CARDS_JS, tasker_cards)
+    except Exception as e:
+        logger.debug(f"Batch lightweight tasker extraction failed: {e}")
+
+    if not isinstance(rows, list) or len(rows) != len(tasker_cards):
+        rows = [None] * len(tasker_cards)
+
+    results: List[Tuple[Dict[str, str], int]] = []
+    for i, (card, row) in enumerate(zip(tasker_cards, rows)):
+        if not isinstance(row, dict):
+            row = _lightweight_identity_fallback(ctx, card)
+
+        name = "Name not found"
+        for candidate in row.get('name_candidates') or []:
+            if ctx.is_potential_name(candidate) and ctx.is_valid_person_name(candidate):
+                name = candidate
+                break
+
+        if name == "Name not found":
+            fallback = _lightweight_identity_fallback(ctx, card)
+            fallback_name = "Name not found"
+            for candidate in fallback.get('name_candidates') or []:
+                if ctx.is_potential_name(candidate) and ctx.is_valid_person_name(candidate):
+                    fallback_name = candidate
+                    break
+            if fallback_name == "Name not found":
+                logger.debug(f"Could not find valid lightweight name in card {i + 1}")
+                continue
+            name = fallback_name
+            row = {**row, **{k: v for k, v in fallback.items() if v}}
+
+        identity = {
+            'name': name,
+            'avatar_id': row.get('avatar_id') or 'Not found',
+            'avatar_src': row.get('avatar_src') or '',
+            'profile_url': row.get('profile_url') or '',
+            'tasker_id': row.get('tasker_id') or '',
+            'signature': row.get('signature') or '',
+        }
+        results.append((identity, i))
+
+    logger.info(f"Extracted {len(results)} lightweight tasker identities from current page")
+    return results
 
 
 def debug_visible_names(ctx):

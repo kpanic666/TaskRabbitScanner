@@ -19,9 +19,11 @@ Address is selected interactively at startup, same as taskrabbit_parser.py.
 
 import csv
 import logging
+import os
 import re
 import sys
 import time
+from datetime import datetime
 from typing import Dict, List, Optional, Tuple
 
 from selenium.webdriver.common.by import By
@@ -40,6 +42,8 @@ CATEGORY_ORDER = ['general_mounting', 'tv_mounting', 'furniture_assembly']
 MAX_PAGES = None
 
 DEFAULT_TARGETS_CSV = 'my_taskers.csv'
+POSITION_HISTORY_CSV = 'position_history.csv'
+HISTORY_FIELDNAMES = ['date_time'] + CATEGORY_ORDER
 
 logging.basicConfig(level=logging.WARNING, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
@@ -67,13 +71,16 @@ def load_targets(csv_path: str) -> List[Dict[str, str]]:
             name = (row.get('name') or '').strip()
             if not name:
                 continue
-            targets.append({
+            target = {
                 'name': name,
                 'hourly_rate': (row.get('hourly_rate') or '').strip(),
                 'review_rating': (row.get('review_rating') or '').strip(),
                 'review_count': (row.get('review_count') or '').strip(),
-                'avatar_id': (row.get('avatar_id') or '').strip(),
-            })
+            }
+            for field in ('avatar_id', 'tasker_id', 'profile_url', 'tasker_url',
+                          'profile_id', 'cloudinary_id'):
+                target[field] = (row.get(field) or '').strip()
+            targets.append(target)
     return targets
 
 
@@ -115,36 +122,71 @@ def _count_score(scraped_val, target_val) -> int:
     return max(0, 40 - min(diff, 40))  # at/above target: closer is better
 
 
-def match_target(tasker: Dict[str, str], targets: List[Dict[str, str]]) -> Optional[int]:
+IDENTITY_FIELDS = (
+    'avatar_id', 'tasker_id', 'profile_url', 'tasker_url',
+    'profile_id', 'cloudinary_id', 'avatar_src',
+)
+
+
+def _norm_id(value: str) -> str:
+    value = (value or '').strip()
+    if not value or value.lower() in ('not found', 'none'):
+        return ''
+    return value.lower().rstrip('/')
+
+
+def _identity_values(tasker: Dict[str, str]) -> set:
+    return {
+        norm for field in IDENTITY_FIELDS
+        if (norm := _norm_id(tasker.get(field, '')))
+    }
+
+
+def has_target_name_match(tasker: Dict[str, str], targets: List[Dict[str, str]],
+                          target_names: Optional[List[str]] = None) -> bool:
+    """Return True when the tasker name matches at least one target name."""
+    t_name = _norm_name(tasker.get('name', ''))
+    if not t_name:
+        return False
+    names = target_names if target_names is not None else [_norm_name(tgt['name']) for tgt in targets]
+    return t_name in names
+
+
+def match_target(tasker: Dict[str, str], targets: List[Dict[str, str]],
+                 target_ids: Optional[List[set]] = None,
+                 target_names: Optional[List[str]] = None) -> Optional[int]:
     """Return index of the best matching target for a scraped tasker, or None.
 
-    Matching is designed to keep working as the tasker's stats change:
-      1. name must match (required)
-      2. avatar_id match is decisive when the target CSV has one
-      3. hourly_rate equality is a strong signal
-      4. cumulative counters (review_count, *_tasks) are compared by
-         proximity, not equality, so growth over time doesn't break matching
+    Stable identifiers (avatar/profile/tasker IDs) are decisive. Name is the
+    fallback; when several targets share a name, rate and cumulative counters
+    are used to disambiguate once full card data is available.
     """
+    tasker_ids = _identity_values(tasker)
+    if tasker_ids:
+        ids = target_ids if target_ids is not None else [_identity_values(tgt) for tgt in targets]
+        for i, tgt_ids in enumerate(ids):
+            if tasker_ids & tgt_ids:
+                return i
+
     t_name = _norm_name(tasker.get('name', ''))
     if not t_name or t_name in ('name not found',):
         return None
 
-    candidates = [i for i, tgt in enumerate(targets) if _norm_name(tgt['name']) == t_name]
+    names = target_names if target_names is not None else [_norm_name(tgt['name']) for tgt in targets]
+    candidates = [i for i, target_name in enumerate(names) if target_name == t_name]
     if not candidates:
         return None
     if len(candidates) == 1:
         return candidates[0]
 
-    # Multiple same-name targets (or ambiguity): score each candidate.
-    t_avatar = tasker.get('avatar_id', '')
+    # Multiple same-name targets: score each candidate. With only lightweight
+    # identity data every score stays 0, so the caller can extract full data.
     t_rate = _norm_number(tasker.get('hourly_rate', ''))
 
-    best, best_score = None, -1
+    best, best_score = None, 0
     for i in candidates:
         tgt = targets[i]
         score = 0
-        if tgt.get('avatar_id') and t_avatar and tgt['avatar_id'] == t_avatar:
-            score += 1000
         tgt_rate = _norm_number(tgt.get('hourly_rate', ''))
         if tgt_rate and t_rate and tgt_rate == t_rate:
             score += 50
@@ -188,18 +230,34 @@ def _paginate_and_match(parser: TaskRabbitParser, targets: List[Dict[str, str]],
     seen_keys = set()
     rank = 0
     pages_processed = 0
+    target_ids = [_identity_values(t) for t in targets]
+    target_names = [_norm_name(t.get('name', '')) for t in targets]
 
-    def process_batch(taskers: List[Dict[str, str]]):
+    def process_batch(items: List[Tuple[Dict[str, str], int]]):
         nonlocal rank
         added = 0
-        for tasker in taskers:
-            key = scraper._tasker_key(tasker)
+        for identity, card_index in items:
+            key = scraper._identity_key(identity)
             if key in seen_keys:
                 continue
             seen_keys.add(key)
             rank += 1
             added += 1
-            idx = match_target(tasker, targets)
+
+            idx = match_target(identity, targets, target_ids, target_names)
+            tasker = identity
+            if idx is not None or has_target_name_match(identity, targets, target_names):
+                full_items = scraper.extract_taskers_from_current_page(
+                    parser, only_card_index=card_index
+                )
+                if full_items:
+                    tasker = dict(full_items[0])
+                    for field in IDENTITY_FIELDS + ('signature',):
+                        if not _norm_id(tasker.get(field, '')) and identity.get(field):
+                            tasker[field] = identity[field]
+                if idx is None:
+                    idx = match_target(tasker, targets, target_ids, target_names)
+
             if idx is not None and idx not in found:
                 found[idx] = {
                     'position': rank,
@@ -229,7 +287,7 @@ def _paginate_and_match(parser: TaskRabbitParser, targets: List[Dict[str, str]],
                 continue
             time.sleep(SLEEP_PAGE_NAVIGATION)
         _wait_for_cards(parser)
-        process_batch(scraper.extract_taskers_from_current_page(parser))
+        process_batch(scraper.extract_lightweight_taskers_from_current_page(parser))
         pages_processed += 1
 
     # --- Phase 2: scroll / load-more / next-page fallback ---
@@ -248,7 +306,7 @@ def _paginate_and_match(parser: TaskRabbitParser, targets: List[Dict[str, str]],
         if clicked:
             time.sleep(3)
         _wait_for_cards(parser, timeout=10)
-        added = process_batch(scraper.extract_taskers_from_current_page(parser))
+        added = process_batch(scraper.extract_lightweight_taskers_from_current_page(parser))
         if added:
             stall = 0
             pages_processed += 1
@@ -331,6 +389,33 @@ def print_statistics(results: Dict[str, Dict], address_name: str):
     print("\n" + "=" * 78)
 
 
+def save_position_history(results: Dict[str, Dict]) -> None:
+    """Append one row per completed run to the position history CSV."""
+    row = {'date_time': datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
+    for category in CATEGORY_ORDER:
+        row[category] = ''
+        cat_results = results.get(category)
+        if not cat_results:
+            continue
+        found = cat_results.get('found') or {}
+        positions = [str(found[idx]['position']) for idx in sorted(found)]
+        if positions:
+            row[category] = ','.join(positions)
+
+    file_exists = (
+        os.path.exists(POSITION_HISTORY_CSV)
+        and os.path.getsize(POSITION_HISTORY_CSV) > 0
+    )
+    try:
+        with open(POSITION_HISTORY_CSV, 'a', newline='', encoding='utf-8') as f:
+            writer = csv.DictWriter(f, fieldnames=HISTORY_FIELDNAMES)
+            if not file_exists:
+                writer.writeheader()
+            writer.writerow(row)
+    except OSError as e:
+        logger.error(f"Could not write position history: {e}")
+
+
 def main() -> int:
     global MAX_PAGES
     csv_path = sys.argv[1] if len(sys.argv) > 1 else DEFAULT_TARGETS_CSV
@@ -388,6 +473,7 @@ def main() -> int:
               f"found {len(found)}/{len(targets)} targets")
 
     print_statistics(results, selected_address_name)
+    save_position_history(results)
     return 0
 
 
